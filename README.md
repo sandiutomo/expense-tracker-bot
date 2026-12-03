@@ -219,3 +219,6 @@ If a Sheets sync fails, the expense is already in Firestore. Re-run it manually 
 - All credentials live in Script Properties and Cloudflare secrets. None belong in the repo.
 - If a token or key is ever committed, rotate it immediately. Removing it in a later commit does not remove it from history.
 - `appsscript.json` grants broad scopes (Sheets, Firestore, external requests). Review before reuse.
+
+[![Sandi Utomo](https://img.shields.io/badge/Made%20by-Sandi%20Utomo%20😎-5A6AE8?style=flat-square&logo=github&logoColor=white)](https://github.com/sandiutomo)
+[![Sandi Utomo](https://img.shields.io/badge/LinkedIn-Sandi%20Utomo-0A66C2?style=flat-square&logo=linkedin&logoColor=white)](https://www.linkedin.com/in/sandiutomo/)
