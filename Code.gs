@@ -5,6 +5,7 @@
  */
 
 const CFG = {
+  build: '2026-12-04-alias1',
   timezone: 'Asia/Jakarta',
   currency: 'IDR',
   currencySymbol: 'Rp',
@@ -18,52 +19,52 @@ const CFG = {
 
   subcategories: {
     'Food & Beverage': [
-      'Restaurant', 'Coffee', 'Fast Food', 
+      'Restaurant', 'Coffee', 'Fast Food',
       'Food Delivery', 'Snacks', 'Drinks'
-      ],
+    ],
     'Transportation': [
-      'Ride-hailing', 'Fuel', 'Parking', 
+      'Ride-hailing', 'Fuel', 'Parking',
       'Toll', 'Public Transport', 'Vehicle Maintenance'
-      ],
+    ],
     'Groceries': [
-      'Supermarket', 'Fresh Produce', 
+      'Supermarket', 'Fresh Produce',
       'Household Supplies'
-      ],
+    ],
     'Shopping': [
       'Clothing', 'Electronics', 'Accessories',
       'Home & Living', 'Online Shopping'
-      ],
+    ],
     'Entertainment': [
-      'Movies', 'Games', 'Events', 
+      'Movies', 'Games', 'Events',
       'Hobbies'
-      ],
+    ],
     'Utilities': [
-      'Electricity', 'Water', 'Internet', 
+      'Electricity', 'Water', 'Internet',
       'Mobile', 'Gas'
-      ],
+    ],
     'Health': [
-      'Pharmacy', 'Doctor', 'Hospital', 
+      'Pharmacy', 'Doctor', 'Hospital',
       'Dental', 'Fitness'
-      ],
+    ],
     'Travel': [
-      'Flights', 'Accommodation', 'Local Transport', 
+      'Flights', 'Accommodation', 'Local Transport',
       'Travel Activities'
-      ],
+    ],
     'Education': [
-      'Courses', 'Books', 'Training', 
+      'Courses', 'Books', 'Training',
       'Learning Subscriptions'
-      ],
+    ],
     'Subscriptions': [
-      'Software', 'Streaming', 'Memberships', 
+      'Software', 'Streaming', 'Memberships',
       'Digital Services'
-      ],
+    ],
     'Personal Care': [
-      'Haircut', 'Skincare', 'Cosmetics', 
+      'Haircut', 'Skincare', 'Cosmetics',
       'Personal Hygiene'
-      ],
+    ],
     'Other': [
       'Miscellaneous'
-      ]
+    ]
   },
 
   paymentMethods: [
@@ -73,10 +74,14 @@ const CFG = {
 
   banks: [
     'BCA', 'Blu', 'CIMB Niaga', 'UOB', 'Mandiri', 'Grab', 'GoPay', 'Other'
-    ],
+  ],
 
   maxReceiptBytes: 19 * 1024 * 1024,
-  pendingMinutes: 15
+  pendingMinutes: 15,
+
+  // Diagnostics
+  logKeep: 20,
+  logDetailMax: 200
 };
 
 /* =========================================================
@@ -84,6 +89,8 @@ const CFG = {
 ========================================================= */
 
 function doPost(e) {
+  let update = null;
+
   try {
     const envelope = JSON.parse(
       (e && e.postData && e.postData.contents) || '{}'
@@ -95,26 +102,40 @@ function doPost(e) {
 
     if (!envelope.secret || envelope.secret !== expectedSecret) {
       console.error('Unauthorized webhook request');
+      logEvent_('auth_fail', 'INTERNAL_SECRET mismatch between Worker and Script Properties');
       return json_({ ok: false, error: 'unauthorized' });
     }
 
     if (!envelope.update) {
+      logEvent_('bad_request', 'envelope has no update');
       return json_({ ok: false, error: 'missing update' });
     }
 
-    handleUpdate_(envelope.update);
+    update = envelope.update;
+    logEvent_('recv', describeUpdate_(update));
+
+    handleUpdate_(update);
     return json_({ ok: true });
 
   } catch (err) {
     console.error(err.stack || err);
+    logEvent_('error', String(err.message || err));
+
+    if (update) notifyError_(update);
+
     return json_({ ok: false, error: String(err) });
   }
 }
 
 function doGet() {
+  const events = getEvents_();
+  const last = events.length ? events[events.length - 1].t : null;
+
   return json_({
     ok: true,
-    service: 'telegram-expense-recorder'
+    service: 'telegram-expense-recorder',
+    build: CFG.build,
+    last_event_at: last
   });
 }
 
@@ -122,6 +143,227 @@ function json_(obj) {
   return ContentService
     .createTextOutput(JSON.stringify(obj))
     .setMimeType(ContentService.MimeType.JSON);
+}
+
+/* =========================================================
+   DIAGNOSTICS
+   Event buffer lives in Script Properties, so it does not
+   depend on Cloud Logging, Firestore or Sheets.
+========================================================= */
+
+function logEvent_(type, detail) {
+  try {
+    const props = PropertiesService.getScriptProperties();
+    const raw = props.getProperty('DIAG_EVENTS');
+    const list = raw ? JSON.parse(raw) : [];
+
+    list.push({
+      t: new Date().toISOString(),
+      type: String(type),
+      d: String(detail || '').slice(0, CFG.logDetailMax)
+    });
+
+    while (list.length > CFG.logKeep) list.shift();
+
+    // Script Property values are capped near 9 KB.
+    while (JSON.stringify(list).length > 8500 && list.length > 1) list.shift();
+
+    props.setProperty('DIAG_EVENTS', JSON.stringify(list));
+  } catch (e) {
+    console.error('logEvent_ failed: ' + (e.stack || e));
+  }
+}
+
+function getEvents_() {
+  try {
+    const raw = PropertiesService
+      .getScriptProperties()
+      .getProperty('DIAG_EVENTS');
+
+    return raw ? JSON.parse(raw) : [];
+  } catch (e) {
+    return [];
+  }
+}
+
+function describeUpdate_(u) {
+  const m = u.message || u.edited_message;
+
+  if (m) {
+    let kind = 'other';
+
+    if (m.photo) {
+      kind = 'photo';
+    } else if (m.document) {
+      kind = 'document';
+    } else if (m.text) {
+      kind = m.text.charAt(0) === '/'
+        ? m.text.split(/\s/)[0].slice(0, 20)
+        : 'text';
+    }
+
+    return `update ${u.update_id} ${kind} from ${m.from && m.from.id}`;
+  }
+
+  if (u.callback_query) {
+    const cb = u.callback_query;
+    const action = String(cb.data || '').split(':')[0];
+
+    return `update ${u.update_id} callback ${action} from ${cb.from && cb.from.id}`;
+  }
+
+  return `update ${u.update_id} other`;
+}
+
+function notifyError_(u) {
+  try {
+    const m = u.message || u.edited_message;
+    const cb = u.callback_query;
+
+    const from = m ? m.from : (cb ? cb.from : null);
+    const chatId = m
+      ? m.chat.id
+      : (cb && cb.message ? cb.message.chat.id : null);
+
+    if (!chatId || !from || !isAllowed_(String(from.id))) return;
+
+    tgSend_(chatId, 'Something went wrong. Send /debug for details.');
+  } catch (e) {
+    console.error('notifyError_ failed: ' + (e.stack || e));
+  }
+}
+
+function formatEvents_() {
+  const events = getEvents_().slice(-10);
+
+  if (!events.length) return 'No events recorded yet.';
+
+  const lines = events.map(ev => {
+    const time = Utilities.formatDate(
+      new Date(ev.t),
+      CFG.timezone,
+      'dd MMM HH:mm:ss'
+    );
+
+    return `${time}  ${ev.type}  ${ev.d}`;
+  });
+
+  return ('Build ' + CFG.build + '\nRecent events:\n\n' + lines.join('\n'))
+    .slice(0, 3500);
+}
+
+function runChecks_() {
+  const out = ['Build: ' + CFG.build];
+
+  const required = [
+    'TELEGRAM_BOT_TOKEN',
+    'FIRESTORE_PROJECT_ID',
+    'GEMINI_API_KEY',
+    'GOOGLE_SHEET_ID',
+    'INTERNAL_SECRET',
+    'ALLOWED_TELEGRAM_IDS'
+  ];
+
+  const props = PropertiesService.getScriptProperties();
+  const missing = required.filter(k => !props.getProperty(k));
+
+  out.push(
+    missing.length
+      ? 'FAIL properties: missing ' + missing.join(', ')
+      : 'OK properties: all ' + required.length + ' set'
+  );
+
+  function check(name, fn) {
+    try {
+      out.push('OK ' + name + ': ' + fn());
+    } catch (e) {
+      out.push('FAIL ' + name + ': ' + String(e.message || e).slice(0, 250));
+    }
+  }
+
+  check('telegram getMe', function () {
+    const r = telegramApi_('getMe');
+    if (!r.ok) throw new Error(JSON.stringify(r));
+    return '@' + r.result.username;
+  });
+
+  check('telegram webhook', function () {
+    const r = telegramApi_('getWebhookInfo');
+    if (!r.ok) throw new Error(JSON.stringify(r));
+
+    const w = r.result;
+
+    if (!w.url) throw new Error('no webhook URL registered');
+
+    let s = 'registered, pending ' + (w.pending_update_count || 0);
+
+    if (w.last_error_date) {
+      s += ', last error ' +
+        Utilities.formatDate(
+          new Date(w.last_error_date * 1000),
+          CFG.timezone,
+          'dd MMM HH:mm:ss'
+        ) +
+        ': ' + w.last_error_message;
+    } else {
+      s += ', no delivery errors';
+    }
+
+    return s;
+  });
+
+  check('firestore', function () {
+    const project = requiredProp_('FIRESTORE_PROJECT_ID');
+
+    const r = firestoreFetch_(
+      `https://firestore.googleapis.com/v1/projects/${project}/databases/(default)/documents:runQuery`,
+      'post',
+      {
+        structuredQuery: {
+          from: [{ collectionId: 'users' }],
+          limit: 1
+        }
+      }
+    );
+
+    return 'reachable (' + r.length + ' row)';
+  });
+
+  check('google sheet', function () {
+    const sheet = getExpenseSheet_();
+    return sheet.getParent().getName() + ' / ' + sheet.getName();
+  });
+
+  check('gemini model', function () {
+    const r = UrlFetchApp.fetch(
+      `https://generativelanguage.googleapis.com/v1beta/models/${CFG.model}`,
+      {
+        method: 'get',
+        headers: { 'x-goog-api-key': requiredProp_('GEMINI_API_KEY') },
+        muteHttpExceptions: true
+      }
+    );
+
+    if (r.getResponseCode() >= 300) {
+      throw new Error(
+        'HTTP ' + r.getResponseCode() + ' ' + r.getContentText().slice(0, 150)
+      );
+    }
+
+    return CFG.model + ' available';
+  });
+
+  return out;
+}
+
+// Run from the Apps Script editor. Output appears in the execution log.
+function runHealthCheck() {
+  Logger.log(runChecks_().join('\n'));
+}
+
+// Run from the Apps Script editor to print the event buffer.
+function showEvents() {
+  Logger.log(formatEvents_());
 }
 
 /* =========================================================
@@ -135,6 +377,7 @@ function handleUpdate_(u) {
 
     if (!isAllowed_(userId)) {
       console.warn('Unauthorized Telegram user: ' + userId);
+      logEvent_('unauthorized_user', 'Telegram user ' + userId + ' is not in ALLOWED_TELEGRAM_IDS');
       return;
     }
 
@@ -171,6 +414,7 @@ function handleUpdate_(u) {
 
       } catch (err) {
         console.error('Receipt processing failed: ' + (err.stack || err));
+        logEvent_('receipt_fail', String(err.message || err));
 
         tgSend_(
           msg.chat.id,
@@ -201,7 +445,10 @@ function handleUpdate_(u) {
   if (cb) {
     const userId = String(cb.from && cb.from.id || '');
 
-    if (!isAllowed_(userId)) return;
+    if (!isAllowed_(userId)) {
+      logEvent_('unauthorized_user', 'Telegram user ' + userId + ' is not in ALLOWED_TELEGRAM_IDS');
+      return;
+    }
 
     tgAnswerCallback_(cb.id);
 
@@ -265,6 +512,14 @@ function handleText_(uid, chatId, text, updateId, messageId) {
     return tgSend_(chatId, helpText_());
   }
 
+  if (/^\/ping\b/i.test(t)) {
+    return tgSend_(chatId, runChecks_().join('\n'));
+  }
+
+  if (/^\/debug\b/i.test(t)) {
+    return tgSend_(chatId, formatEvents_());
+  }
+
   if (/^\/cancel\b/i.test(t) || /^cancel$/i.test(t)) {
     return cancelPending_(uid, chatId);
   }
@@ -305,17 +560,17 @@ function handleText_(uid, chatId, text, updateId, messageId) {
   const category = guessCategory_(desc);
 
   const data = {
-  merchant: null,
-  transaction_date: new Date().toISOString(),
-  amount: amount,
-  currency: CFG.currency,
-  category: guessCategory_(desc),
-  subcategory: guessSubcategory_(guessCategory_(desc), desc),
-  payment_method: detectManualPaymentMethod_(desc),
-  bank: detectManualBank_(desc),
-  description: desc,
-  confidence: 0.8
-};
+    merchant: null,
+    transaction_date: new Date().toISOString(),
+    amount: amount,
+    currency: CFG.currency,
+    category: category,
+    subcategory: guessSubcategory_(category, desc),
+    payment_method: detectManualPaymentMethod_(desc),
+    bank: detectManualBank_(desc),
+    description: desc,
+    confidence: 0.8
+  };
 
   savePendingAndAsk_(uid, chatId, data, updateId, messageId, 'text');
 }
@@ -414,8 +669,9 @@ Return this JSON structure:
 
   const apiKey = requiredProp_('GEMINI_API_KEY');
 
+  // Key goes in a header, not the URL, so network errors cannot leak it.
   const endpoint =
-    `https://generativelanguage.googleapis.com/v1beta/models/${CFG.model}:generateContent?key=${encodeURIComponent(apiKey)}`;
+    `https://generativelanguage.googleapis.com/v1beta/models/${CFG.model}:generateContent`;
 
   const payload = {
     contents: [{
@@ -438,6 +694,7 @@ Return this JSON structure:
   const r = UrlFetchApp.fetch(endpoint, {
     method: 'post',
     contentType: 'application/json',
+    headers: { 'x-goog-api-key': apiKey },
     payload: JSON.stringify(payload),
     muteHttpExceptions: true
   });
@@ -487,8 +744,8 @@ Return this JSON structure:
     data.subcategory
   );
 
-  data.payment_method = normalizeChoice_(data.payment_method, CFG.paymentMethods);
-  data.bank = normalizeChoice_(data.bank, CFG.banks);
+  data.payment_method = normalizePaymentMethod_(data.payment_method);
+  data.bank = normalizeBank_(data.bank);
   data.transaction_date = normalizeDate_(data.transaction_date);
 
   if (!(data.amount > 0)) {
@@ -643,8 +900,8 @@ function confirmPending_(uid, chatId, updateId) {
     currency: d.currency || CFG.currency,
     category: category,
     subcategory: normalizeSubcategory_(category, d.subcategory),
-    payment_method: normalizeChoice_(d.payment_method, CFG.paymentMethods),
-    bank: normalizeChoice_(d.bank, CFG.banks),
+    payment_method: normalizePaymentMethod_(d.payment_method),
+    bank: normalizeBank_(d.bank),
     description: d.description || null,
     source: p.source,
     telegram_update_id: String(p.update_id),
@@ -661,8 +918,9 @@ function confirmPending_(uid, chatId, updateId) {
     syncExpenseToSheet_(expenseId, expense);
   } catch (sheetError) {
     console.error('Google Sheets sync failed: ' + (sheetError.stack || sheetError));
+    logEvent_('sheet_sync_fail', expenseId + ': ' + String(sheetError.message || sheetError));
     sheetSyncMessage =
-      '\n\nExpense saved to Firestore, but Google Sheets sync failed. Please check Apps Script logs.';
+      '\n\nExpense saved to Firestore, but Google Sheets sync failed. Send /debug for details.';
   }
 
   fsDelete_(path);
@@ -777,7 +1035,7 @@ function editPending_(uid, chatId, command) {
   }
 
   if (field === 'payment' || field === 'payment method') {
-    const method = normalizeChoice_(value, CFG.paymentMethods);
+    const method = normalizePaymentMethod_(value);
 
     if (!method) {
       return tgSend_(chatId, `Payment method must be one of:\n${CFG.paymentMethods.join(', ')}`);
@@ -787,7 +1045,7 @@ function editPending_(uid, chatId, command) {
   }
 
   if (field === 'bank') {
-    const bank = normalizeChoice_(value, CFG.banks);
+    const bank = normalizeBank_(value);
 
     if (!bank) {
       return tgSend_(chatId, `Bank/provider must be one of:\n${CFG.banks.join(', ')}`);
@@ -834,13 +1092,14 @@ function report_(uid, chatId, period) {
     );
   }
 
-  // const docs = fsQueryExpenses_(uid, start.toISOString(), end.toISOString());
   let docs;
+
   try {
     docs = fsQueryExpenses_(uid, start.toISOString(), end.toISOString());
   } catch (err) {
     console.error('Report query failed: ' + (err.stack || err));
-    return tgSend_(chatId, 'Report error: ' + String(err).slice(0, 300));
+    logEvent_('report_fail', String(err.message || err));
+    return tgSend_(chatId, 'Could not load the report. Send /debug for details.');
   }
 
   const total = docs.reduce((s, x) => s + Number(x.amount || 0), 0);
@@ -1081,54 +1340,62 @@ function guessSubcategory_(category, description) {
   return category === 'Other' ? 'Miscellaneous' : null;
 }
 
-function detectManualPaymentMethod_(text) {
+/* =========================================================
+   BANK AND PAYMENT METHOD ALIASES
+   Rules are checked top to bottom and the first match wins.
+   Used for manual text, EDIT commands and receipt extraction.
+   Every name here must also exist in CFG.banks or
+   CFG.paymentMethods, otherwise the rule is skipped.
+========================================================= */
+
+const BANK_RULES = [
+  ['Blu',        /\bblu(?:\s*(?:by\s*)?bca)?\b/],
+  ['BCA',        /\b(?:m-?bca|klik-?bca|bca|bank\s*central\s*asia)\b/],
+  ['CIMB Niaga', /\bcimb(?:\s*niaga)?\b|\bocto(?:\s*mobile)?\b/],
+  ['UOB',        /\buob\b/],
+  ['Mandiri',    /\b(?:mandiri|livin)\b/],
+  ['GoPay',      /\bgo-?pay\b/],
+  ['Grab',       /\bgrab[\s-]?pay\b/]
+];
+
+const PAYMENT_RULES = [
+  ['QRIS',          /\b(?:qris|qr\s*(?:code\s*)?pay(?:ment)?)\b/],
+  ['PayLater',      /\b(?:(?:go|shopee)?-?pay\s*-?later|spaylater|kredivo|akulaku|atome)\b/],
+  ['Credit Card',   /\b(?:(?:credit|kredit)\s*card|kartu\s*kredit|cc)\b/],
+  ['Debit Card',    /\b(?:debit(?:\s*card)?|kartu\s*debit)\b/],
+  ['Bank Transfer', /\b(?:bank\s*transfer|transfer|trf|tf)\b/],
+  ['E-Wallet',      /\b(?:e-?wallet|digital\s*wallet|dompet\s*digital)\b/],
+  ['Cash',          /\b(?:cash|tunai)\b/]
+];
+
+function matchRule_(rules, text, allowed) {
   const x = String(text || '').toLowerCase();
 
-  if (/\bqris\b|\bqr payment\b|\bqr code payment\b/.test(x)) {
-    return 'QRIS';
-  }
-
-  if (/\bcredit card\b|\bcc\b/.test(x)) {
-    return 'Credit Card';
-  }
-
-  if (/\bdebit card\b|\bdebit\b/.test(x)) {
-    return 'Debit Card';
-  }
-
-  if (/\bbank transfer\b|\btransfer\b/.test(x)) {
-    return 'Bank Transfer';
-  }
-
-  if (/\be-wallet\b|\bewallet\b|\bdigital wallet\b/.test(x)) {
-    return 'E-Wallet';
-  }
-
-  if (/\bcash\b|\btunai\b/.test(x)) {
-    return 'Cash';
+  for (const rule of rules) {
+    if (allowed && !allowed.includes(rule[0])) continue;
+    if (rule[1].test(x)) return rule[0];
   }
 
   return null;
 }
 
+// Exact name first (case-insensitive), then alias match.
+function normalizeBank_(value) {
+  return normalizeChoice_(value, CFG.banks) ||
+    matchRule_(BANK_RULES, value, CFG.banks);
+}
+
+function normalizePaymentMethod_(value) {
+  return normalizeChoice_(value, CFG.paymentMethods) ||
+    matchRule_(PAYMENT_RULES, value, CFG.paymentMethods);
+}
+
+function detectManualPaymentMethod_(text) {
+  return matchRule_(PAYMENT_RULES, text, CFG.paymentMethods);
+}
+
 function detectManualBank_(text) {
-  const x = String(text || '').toLowerCase();
-
-  const providers = {
-    'BCA': /\bbca\b/,
-    'Blu': /\bblu\b/,
-    'CIMB Niaga': /\bcimb\b/,
-    'UOB': /\buob\b/,
-    'GoPay': /\bgopay\b/
-  };
-
-  for (const provider in providers) {
-    if (providers[provider].test(x)) {
-      return provider;
-    }
-  }
-
-  return null;
+  return matchRule_(BANK_RULES, text, CFG.banks);
 }
 
 function normalizeSubcategory_(category, subcategory) {
@@ -1184,7 +1451,9 @@ function helpText_() {
     '/today — today\n' +
     '/week — this week\n' +
     '/month — this month\n' +
-    '/cancel — discard pending expense\n\n' +
+    '/cancel — discard pending expense\n' +
+    '/ping — system check\n' +
+    '/debug — recent events\n\n' +
     '*Edit pending expense:*\n' +
     '`EDIT AMOUNT 75000`\n' +
     '`EDIT CATEGORY Shopping`\n' +
@@ -1193,6 +1462,8 @@ function helpText_() {
     '`EDIT DATE 2026-11-28`\n' +
     '`EDIT PAYMENT QRIS`\n' +
     '`EDIT BANK BCA`\n\n' +
+    '*Shortcuts:* cc = Credit Card, cimb = CIMB Niaga, ' +
+    'trf = Bank Transfer, blu = Blu\n\n' +
     '*Payment methods:*\n' +
     CFG.paymentMethods.join(', ') +
     '\n\n*Banks / Providers:*\n' +
@@ -1533,6 +1804,7 @@ function tgSend_(chatId, text, keyboard, parseMode) {
 
   if (!r.ok) {
     console.error('Telegram sendMessage failed: ' + JSON.stringify(r));
+    logEvent_('send_fail', String(r.description || JSON.stringify(r)));
   }
 
   return r;
@@ -1549,7 +1821,6 @@ function tgAnswerCallback_(id) {
 ========================================================= */
 function requiredProp_(k) {
   const v = PropertiesService.getScriptProperties().getProperty(k);
-
   if (!v) throw new Error('Missing Script Property: ' + k);
 
   return v;
