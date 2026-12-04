@@ -4,7 +4,7 @@
 # workers.dev URL). A different name creates a second Worker with a
 # new URL, and the Telegram webhook would keep pointing at the old one.
 name = "telegram-expense-recorder"
-main = "worker/worker.js"
+main = "worker.js"
 compatibility_date = "2026-11-01"
 
 # Keep variables set in the dashboard when deploying from Git.
