@@ -1,0 +1,21 @@
+# Cloudflare Worker config for the Telegram Expense Recorder.
+#
+# name must match the existing Worker exactly (the first part of its
+# workers.dev URL). A different name creates a second Worker with a
+# new URL, and the Telegram webhook would keep pointing at the old one.
+name = "telegram-expense-recorder"
+main = "worker/worker.js"
+compatibility_date = "2026-11-01"
+
+# Keep variables set in the dashboard when deploying from Git.
+# Without this, a deploy replaces them with the (empty) values in this file.
+keep_vars = true
+
+# Secrets are NOT declared here. Set them in the dashboard
+# (Settings, Variables and Secrets, type Secret):
+#   APPS_SCRIPT_URL
+#   TELEGRAM_WEBHOOK_SECRET
+#   INTERNAL_SECRET
+
+[observability]
+enabled = true
